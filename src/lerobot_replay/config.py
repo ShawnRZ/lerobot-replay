@@ -26,6 +26,8 @@ class TargetConfig:
     topic: str
     home_position: tuple[float, ...]
     msg_type: str = DEFAULT_MSG_TYPE
+    feedback_topic: str | None = None
+    feedback_msg_type: str = DEFAULT_MSG_TYPE
     feature: str = "action"
     start_feature: str | None = None
     indices: tuple[int, ...] | None = None
@@ -148,6 +150,20 @@ def load_config(path: Path) -> ReplayConfig:
         if not msg_type:
             raise ValueError(f"{ctx}.msg_type 不能为空")
 
+        feedback_topic_raw = item.get("feedback_topic")
+        feedback_topic: str | None = None
+        if feedback_topic_raw is not None:
+            if (
+                not isinstance(feedback_topic_raw, str)
+                or not feedback_topic_raw.strip()
+            ):
+                raise ValueError(f"{ctx}.feedback_topic 必须为非空字符串")
+            feedback_topic = feedback_topic_raw.strip()
+
+        feedback_msg_type = str(item.get("feedback_msg_type", DEFAULT_MSG_TYPE)).strip()
+        if not feedback_msg_type:
+            raise ValueError(f"{ctx}.feedback_msg_type 不能为空")
+
         feature = str(item.get("feature", "action")).strip()
         if not feature:
             raise ValueError(f"{ctx}.feature 不能为空")
@@ -189,6 +205,8 @@ def load_config(path: Path) -> ReplayConfig:
                 topic=topic,
                 home_position=home_position,
                 msg_type=msg_type,
+                feedback_topic=feedback_topic,
+                feedback_msg_type=feedback_msg_type,
                 feature=feature,
                 start_feature=start_feature,
                 indices=indices,

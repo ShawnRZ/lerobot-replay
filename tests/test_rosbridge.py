@@ -132,3 +132,47 @@ def test_dry_run_client_records_published_frames() -> None:
     assert len(client.advertised) == 2
     assert len(client.published) == 6
     assert client.published[-1] == ("/motion_target/grip", [100.0])
+
+
+def test_rosbridge_client_subscribes_and_receives_feedback() -> None:
+    received_ops: list[str] = []
+
+    async def handler(ws: ws_server.ServerConnection) -> None:
+        async for raw in ws:
+            msg = json.loads(raw)
+            received_ops.append(msg["op"])
+            if msg["op"] == "subscribe":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "op": "publish",
+                            "topic": msg["topic"],
+                            "msg": {
+                                "header": {"stamp": {"sec": 12, "nanosec": 34}},
+                                "position": [0.11, -0.22],
+                            },
+                        }
+                    )
+                )
+
+    async def run() -> None:
+        async with ws_server.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = RosbridgeClient(f"ws://127.0.0.1:{port}")
+            await client.connect()
+            await client.subscribe(
+                "/hdas/feedback_arm_left", "sensor_msgs/msg/JointState"
+            )
+            for _ in range(50):
+                sample = client.get_latest_feedback("/hdas/feedback_arm_left")
+                if sample is not None:
+                    break
+                await asyncio.sleep(0.01)
+            sample = client.get_latest_feedback("/hdas/feedback_arm_left")
+            assert sample is not None
+            assert sample.position == (0.11, -0.22)
+            assert sample.msg_stamp_ns == 12_000_000_034
+            await client.close()
+
+    asyncio.run(run())
+    assert received_ops == ["subscribe", "unsubscribe"]

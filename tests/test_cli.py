@@ -1,7 +1,8 @@
-"""测试交互式 CLI 完整确认流程。"""
+"""测试交互式 CLI 完整确认流程与日志录制提问。"""
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 import pytest
@@ -18,11 +19,13 @@ rosbridge:
 targets:
   - name: arm
     topic: /motion_target/arm
+    feedback_topic: /hdas/feedback_arm
     feature: custom_action
     indices: [0, 1]
     home_position: [0.0, 0.0]
   - name: grip
     topic: /motion_target/grip
+    feedback_topic: /hdas/feedback_grip
     feature: custom_action
     indices: [2]
     scale: 100.0
@@ -33,16 +36,18 @@ targets:
     return path
 
 
-def test_interactive_full_flow_default_fps_dry_run(
+def test_interactive_full_flow_default_logging_and_fps_dry_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     ds_root = make_synthetic_v3_dataset(tmp_path / "ds", fps=100.0)
     cfg_path = _write_test_config(tmp_path / "cfg.yaml")
+    log_dir = tmp_path / "replay_logs"
 
-    # 选 episode 0 -> 确认1(y) -> 播放频率直接回车(默认 100) -> 确认2(y) -> 确认3(y) -> 退出(q)
-    inputs = iter(["0", "y", "", "y", "y", "q"])
+    # 启动提问: 默认回车开启日志 -> 输入日志目录
+    # 随后: 选 episode 0 -> 确认1(y) -> 播放频率直接回车(默认 100) -> 确认2(y) -> 确认3(y) -> 退出(q)
+    inputs = iter(["", str(log_dir), "0", "y", "", "y", "y", "q"])
     monkeypatch.setattr(
         "rich.console.Console.input", lambda self, prompt="": next(inputs)
     )
@@ -50,14 +55,24 @@ def test_interactive_full_flow_default_fps_dry_run(
     rc = main([str(ds_root), "-c", str(cfg_path), "--dry-run"])
     assert rc == 0
     out = capsys.readouterr().out
+    assert "日志录制已开启" in out
     assert "Episode 0 详情" in out
     assert "已发送 Episode 0 起始状态" in out
     assert "播放频率已设为 100 Hz" in out
     assert "轨迹执行完成" in out
     assert "已发送初始状态 (home_position)" in out
+    assert "执行日志已保存" in out
+
+    csv_files = list(log_dir.glob("replay_ep000_*.csv"))
+    assert len(csv_files) == 1
+    with csv_files[0].open("r", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    # 1 header + 1 sync_start + 3 steps + 1 home = 6 行
+    assert len(rows) == 6
+    assert [r[0] for r in rows[1:]] == ["sync_start", "step", "step", "step", "home"]
 
 
-def test_interactive_custom_fps_and_invalid_retry(
+def test_interactive_custom_fps_and_logging_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -65,8 +80,8 @@ def test_interactive_custom_fps_and_invalid_retry(
     ds_root = make_synthetic_v3_dataset(tmp_path / "ds", fps=30.0)
     cfg_path = _write_test_config(tmp_path / "cfg.yaml")
 
-    # 选 episode 0 -> 确认1(y) -> 无效频率(-5, abc) -> 自定义 120 -> 确认2(y) -> 确认3(n) -> 退出(q)
-    inputs = iter(["0", "y", "-5", "abc", "120", "y", "n", "q"])
+    # 启动提问: 关闭日志(n) -> 选 episode 0 -> 确认1(y) -> 无效频率(-5, abc) -> 自定义 120 -> 确认2(y) -> 确认3(n) -> 退出(q)
+    inputs = iter(["n", "0", "y", "-5", "abc", "120", "y", "n", "q"])
     monkeypatch.setattr(
         "rich.console.Console.input", lambda self, prompt="": next(inputs)
     )
@@ -74,10 +89,12 @@ def test_interactive_custom_fps_and_invalid_retry(
     rc = main([str(ds_root), "-c", str(cfg_path), "--dry-run"])
     assert rc == 0
     out = capsys.readouterr().out
+    assert "已关闭日志录制" in out
     assert "播放频率必须为正有限数值" in out
     assert "无效频率" in out
     assert "播放频率已设为 120 Hz" in out
     assert "轨迹执行完成" in out
+    assert "执行日志已保存" not in out
 
 
 def test_interactive_cancel_at_first_confirm(
@@ -88,8 +105,8 @@ def test_interactive_cancel_at_first_confirm(
     ds_root = make_synthetic_v3_dataset(tmp_path / "ds", fps=100.0)
     cfg_path = _write_test_config(tmp_path / "cfg.yaml")
 
-    # 选 episode 1 -> 确认1(n) -> 退出(q)
-    inputs = iter(["1", "n", "q"])
+    # 关闭日志(n) -> 选 episode 1 -> 确认1(n) -> 退出(q)
+    inputs = iter(["n", "1", "n", "q"])
     monkeypatch.setattr(
         "rich.console.Console.input", lambda self, prompt="": next(inputs)
     )

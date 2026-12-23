@@ -8,6 +8,7 @@ rosbridge:
 targets:
   - name: "arm_left"
     topic: "/motion_target/target_joint_state_arm_left"
+    feedback_topic: "/hdas/feedback_arm_left"
     msg_type: "sensor_msgs/msg/JointState"
     feature: "action"
     # 可选：同步起始状态时使用不同列（如 "observation.state"），默认与 feature 相同
@@ -27,6 +28,7 @@ targets:
 
   - name: "gripper_left"
     topic: "/motion_target/target_position_gripper_left"
+    feedback_topic: "/hdas/feedback_gripper_left"
     msg_type: "sensor_msgs/msg/JointState"
     feature: "action"
     indices: [6]
@@ -36,6 +38,7 @@ targets:
 
   - name: "arm_right"
     topic: "/motion_target/target_joint_state_arm_right"
+    feedback_topic: "/hdas/feedback_arm_right"
     msg_type: "sensor_msgs/msg/JointState"
     feature: "action"
     indices: [7, 8, 9, 10, 11, 12]
@@ -45,6 +48,7 @@ targets:
 
   - name: "gripper_right"
     topic: "/motion_target/target_position_gripper_right"
+    feedback_topic: "/hdas/feedback_gripper_right"
     msg_type: "sensor_msgs/msg/JointState"
     feature: "action"
     indices: [13]

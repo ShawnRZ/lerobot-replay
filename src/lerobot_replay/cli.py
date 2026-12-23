@@ -26,13 +26,16 @@ from websockets.exceptions import WebSocketException
 
 from .config import ReplayConfig, default_config_path, load_config
 from .dataset import EpisodeInfo, EpisodeTrajectory, LeRobotV3Dataset, ResolvedTarget
+from .logger import EpisodeCsvLogger
 from .rosbridge import (
     DryRunClient,
     PublisherClient,
     RosbridgeClient,
     advertise_targets,
+    collect_target_feedbacks,
     publish_positions,
     replay_trajectory,
+    subscribe_feedback_targets,
 )
 
 PAGE_SIZE = 25
@@ -80,23 +83,48 @@ def _format_vector(values: Sequence[float] | np.ndarray) -> str:
     return "[" + ", ".join(f"{float(v):.4f}" for v in arr) + "]"
 
 
-def _confirm(console: Console, prompt: str) -> bool:
+def _confirm(console: Console, prompt: str, *, default: bool = False) -> bool:
+    hint = "\\[Y/n]" if default else "\\[y/N]"
     while True:
         try:
             answer = (
                 console.input(
-                    f"[bold yellow]{prompt}[/bold yellow] [dim]\\[y/N][/dim]: "
+                    f"[bold yellow]{prompt}[/bold yellow] [dim]{hint}[/dim]: "
                 )
                 .strip()
                 .lower()
             )
         except EOFError:
             return False
+        if answer == "":
+            return default
         if answer in ("y", "yes"):
             return True
-        if answer in ("", "n", "no"):
+        if answer in ("n", "no"):
             return False
         console.print("[red]请输入 y 或 n[/red]")
+
+
+def _prompt_log_settings(console: Console) -> Path | None:
+    if not _confirm(
+        console,
+        "是否录制执行日志（下发目标 + 实时反馈）？",
+        default=True,
+    ):
+        console.print("[dim]已关闭日志录制。[/dim]")
+        return None
+    try:
+        raw_dir = console.input(
+            "[bold yellow]请输入日志保存目录[/bold yellow] "
+            "[dim]\\[默认 .，直接回车使用当前目录][/dim]: "
+        ).strip()
+    except EOFError:
+        return Path(".")
+    log_dir = Path(".") if raw_dir == "" else Path(raw_dir)
+    console.print(
+        f"[green]日志录制已开启，将保存至: {log_dir.expanduser().resolve()}[/green]"
+    )
+    return log_dir
 
 
 def _prompt_fps(console: Console, default_fps: float) -> float | None:
@@ -154,7 +182,8 @@ def _render_overview(
 
     map_table = Table(title="特征 -> ROS 话题映射", show_lines=False)
     map_table.add_column("名称", style="bold")
-    map_table.add_column("话题", style="cyan")
+    map_table.add_column("目标话题", style="cyan")
+    map_table.add_column("反馈话题", style="blue")
     map_table.add_column("特征列", style="green")
     map_table.add_column("维度索引")
     map_table.add_column("初始位置 (home_position)")
@@ -167,6 +196,7 @@ def _render_overview(
         map_table.add_row(
             rt.config.name,
             rt.config.topic,
+            rt.config.feedback_topic or "-",
             feat_desc,
             str(list(rt.indices)),
             _format_vector(rt.config.home_position),
@@ -300,6 +330,8 @@ async def _run_interactive(
         dry_run,
     )
 
+    log_dir = _prompt_log_settings(console)
+
     client: PublisherClient = (
         DryRunClient()
         if dry_run
@@ -315,7 +347,18 @@ async def _run_interactive(
     )
     await client.connect()
     await advertise_targets(client, resolved_targets)
-    console.print("[green]连接成功，已注册所有目标话题。[/green]\n")
+    if log_dir is not None:
+        fb_topics = await subscribe_feedback_targets(client, resolved_targets)
+        if fb_topics:
+            console.print(
+                f"[green]连接成功，已注册所有目标话题并订阅 {len(fb_topics)} 个反馈话题。[/green]\n"
+            )
+        else:
+            console.print(
+                "[green]连接成功，已注册所有目标话题（未配置 feedback_topic，仅记录下发命令）。[/green]\n"
+            )
+    else:
+        console.print("[green]连接成功，已注册所有目标话题。[/green]\n")
 
     home_positions = {
         rt.config.name: rt.config.home_position for rt in resolved_targets
@@ -343,90 +386,147 @@ async def _run_interactive(
                 console.print("[dim]已取消，返回 Episode 列表。[/dim]\n")
                 continue
 
-            await publish_positions(
-                client, resolved_targets, trajectory.start_positions
+            episode_logger = (
+                EpisodeCsvLogger(log_dir, selected.episode_index, resolved_targets)
+                if log_dir is not None
+                else None
             )
-            console.print(
-                f"[green]已发送 Episode {selected.episode_index} 起始状态到所有目标话题。[/green]"
-            )
-
-            # 播放前确认播放频率（默认数据集 fps / --fps）
-            playback_fps = _prompt_fps(console, effective_fps)
-            if playback_fps is None:
-                confirm_play = False
-            else:
-                trajectory = replace(trajectory, fps=playback_fps)
-                est_duration = trajectory.num_frames / playback_fps
+            try:
+                sync_stamp_ns = await publish_positions(
+                    client, resolved_targets, trajectory.start_positions
+                )
+                if episode_logger is not None:
+                    episode_logger.write(
+                        event="sync_start",
+                        step=-1,
+                        wall_time_ns=sync_stamp_ns,
+                        elapsed_s=0.0,
+                        commands=trajectory.start_positions,
+                        feedbacks=collect_target_feedbacks(client, resolved_targets),
+                    )
                 console.print(
-                    f"[cyan]播放频率已设为 {playback_fps:g} Hz（共 {trajectory.num_frames} 帧，"
-                    f"预计耗时 {est_duration:.2f} s）[/cyan]"
-                )
-                # 确认 2：确认开始执行轨迹
-                confirm_play = _confirm(
-                    console,
-                    f"\\[确认 2/3] 已同步到起始状态，确认以 {playback_fps:g} Hz 开始执行 "
-                    f"Episode {selected.episode_index} 轨迹？",
+                    f"[green]已发送 Episode {selected.episode_index} 起始状态到所有目标话题。[/green]"
                 )
 
-            if confirm_play:
-                console.print("[cyan]开始执行轨迹（按 Ctrl-C 可随时中止）...[/cyan]")
-                total_duration_str = str(timedelta(seconds=round(est_duration)))
-                with Progress(
-                    TextColumn("[progress.description]{task.description}"),
-                    BarColumn(),
-                    MofNCompleteColumn(),
-                    TimeElapsedColumn(),
-                    TextColumn("/"),
-                    TextColumn(f"[progress.remaining]{total_duration_str}"),
-                    console=console,
-                ) as progress:
-                    task_id = progress.add_task(
-                        f"Episode {selected.episode_index}",
-                        total=trajectory.num_frames,
-                    )
-
-                    def _on_progress(
-                        step: int,
-                        total: int,
-                        elapsed_s: float,
-                        *,
-                        _task_id=task_id,
-                    ) -> None:
-                        del total, elapsed_s
-                        progress.update(_task_id, completed=step)
-
-                    stats = await replay_trajectory(
-                        client,
-                        resolved_targets,
-                        trajectory,
-                        on_progress=_on_progress,
-                    )
-
-                if stats.interrupted:
-                    console.print(
-                        f"[bold red]轨迹执行已中止：[/bold red]"
-                        f"已发送 {stats.sent_frames}/{stats.total_frames} 帧，耗时 {stats.elapsed_s:.2f} s"
-                    )
+                # 播放前确认播放频率（默认数据集 fps / --fps）
+                playback_fps = _prompt_fps(console, effective_fps)
+                if playback_fps is None:
+                    confirm_play = False
                 else:
+                    trajectory = replace(trajectory, fps=playback_fps)
+                    est_duration = trajectory.num_frames / playback_fps
                     console.print(
-                        f"[bold green]轨迹执行完成：[/bold green]"
-                        f"共 {stats.sent_frames}/{stats.total_frames} 帧，"
-                        f"耗时 {stats.elapsed_s:.2f} s，平均 {stats.actual_hz:.2f} Hz"
+                        f"[cyan]播放频率已设为 {playback_fps:g} Hz（共 {trajectory.num_frames} 帧，"
+                        f"预计耗时 {est_duration:.2f} s）[/cyan]"
                     )
-            else:
-                console.print("[dim]已跳过轨迹执行。[/dim]")
+                    # 确认 2：确认开始执行轨迹
+                    confirm_play = _confirm(
+                        console,
+                        f"\\[确认 2/3] 已同步到起始状态，确认以 {playback_fps:g} Hz 开始执行 "
+                        f"Episode {selected.episode_index} 轨迹？",
+                    )
 
-            # 确认 3：确认回到初始状态 (home_position)
-            if _confirm(console, "\\[确认 3/3] 确认回到初始状态 (home_position)？"):
-                await publish_positions(client, resolved_targets, home_positions)
-                console.print("[green]已发送初始状态 (home_position)：[/green]")
-                for rt in resolved_targets:
+                if confirm_play:
                     console.print(
-                        f"  • {rt.config.name} -> {rt.config.topic}: "
-                        f"{_format_vector(rt.config.home_position)}"
+                        "[cyan]开始执行轨迹（按 Ctrl-C 可随时中止）...[/cyan]"
                     )
-            else:
-                console.print("[dim]已跳过回初始状态，保持当前位置。[/dim]")
+                    total_duration_str = str(timedelta(seconds=round(est_duration)))
+                    with Progress(
+                        TextColumn("[progress.description]{task.description}"),
+                        BarColumn(),
+                        MofNCompleteColumn(),
+                        TimeElapsedColumn(),
+                        TextColumn("/"),
+                        TextColumn(f"[progress.remaining]{total_duration_str}"),
+                        console=console,
+                    ) as progress:
+                        task_id = progress.add_task(
+                            f"Episode {selected.episode_index}",
+                            total=trajectory.num_frames,
+                        )
+
+                        def _on_progress(
+                            step: int,
+                            total: int,
+                            elapsed_s: float,
+                            *,
+                            _task_id=task_id,
+                        ) -> None:
+                            del total, elapsed_s
+                            progress.update(_task_id, completed=step)
+
+                        def _on_frame(
+                            step: int,
+                            wall_time_ns: int,
+                            elapsed_s: float,
+                            frame_positions: dict[str, np.ndarray],
+                            *,
+                            _logger=episode_logger,
+                        ) -> None:
+                            if _logger is not None:
+                                _logger.write(
+                                    event="step",
+                                    step=step,
+                                    wall_time_ns=wall_time_ns,
+                                    elapsed_s=elapsed_s,
+                                    commands=frame_positions,
+                                    feedbacks=collect_target_feedbacks(
+                                        client, resolved_targets
+                                    ),
+                                )
+
+                        stats = await replay_trajectory(
+                            client,
+                            resolved_targets,
+                            trajectory,
+                            on_progress=_on_progress,
+                            on_frame=_on_frame if episode_logger is not None else None,
+                        )
+
+                    if stats.interrupted:
+                        console.print(
+                            f"[bold red]轨迹执行已中止：[/bold red]"
+                            f"已发送 {stats.sent_frames}/{stats.total_frames} 帧，耗时 {stats.elapsed_s:.2f} s"
+                        )
+                    else:
+                        console.print(
+                            f"[bold green]轨迹执行完成：[/bold green]"
+                            f"共 {stats.sent_frames}/{stats.total_frames} 帧，"
+                            f"耗时 {stats.elapsed_s:.2f} s，平均 {stats.actual_hz:.2f} Hz"
+                        )
+                else:
+                    console.print("[dim]已跳过轨迹执行。[/dim]")
+
+                # 确认 3：确认回到初始状态 (home_position)
+                if _confirm(console, "\\[确认 3/3] 确认回到初始状态 (home_position)？"):
+                    home_stamp_ns = await publish_positions(
+                        client, resolved_targets, home_positions
+                    )
+                    if episode_logger is not None:
+                        episode_logger.write(
+                            event="home",
+                            step=-1,
+                            wall_time_ns=home_stamp_ns,
+                            elapsed_s=0.0,
+                            commands=home_positions,
+                            feedbacks=collect_target_feedbacks(
+                                client, resolved_targets
+                            ),
+                        )
+                    console.print("[green]已发送初始状态 (home_position)：[/green]")
+                    for rt in resolved_targets:
+                        console.print(
+                            f"  • {rt.config.name} -> {rt.config.topic}: "
+                            f"{_format_vector(rt.config.home_position)}"
+                        )
+                else:
+                    console.print("[dim]已跳过回初始状态，保持当前位置。[/dim]")
+            finally:
+                if episode_logger is not None:
+                    episode_logger.close()
+                    console.print(
+                        f"[cyan]执行日志已保存: {episode_logger.path}（共 {episode_logger.row_count} 行）[/cyan]"
+                    )
 
             console.print()
     finally:

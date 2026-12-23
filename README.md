@@ -37,18 +37,22 @@ lerobot-replay /path/to/lerobot_v3_dataset --dry-run
 
 ## 交互流程
 
-1. 启动后读取 `meta/info.json` 与 `meta/episodes/**/*.parquet`，列出所有 episode 的 **ID、帧数、时长**（支持翻页 `n`/`p`、显示全部 `a`、退出 `q`）。
-2. 输入 Episode ID，展示该 episode 详情与第 0 帧起始状态预览。
-3. **[确认 1/3]** 二次确认所选 episode → 单次发布第 0 帧同步到起始状态。
-4. **确认播放频率**：输入本次播放频率（Hz），直接回车使用数据集默认 `fps`（或 `--fps` 指定值），并显示预计播放时长。
-5. **[确认 2/3]** 确认以该频率开始执行整条轨迹（按 `Ctrl-C` 可随时中止）。
-6. **[确认 3/3]** 确认回到配置中指定的 `home_position` 初始状态，然后返回列表继续选择或退出。
+1. 启动后读取 `meta/info.json` 与 `meta/episodes/**/*.parquet`，依次询问：
+   - **是否录制执行日志**（默认开启 `[Y/n]`，含下发目标与实时反馈）
+   - **日志保存目录**（直接回车默认当前目录 `.`）
+2. 列出所有 episode 的 **ID、帧数、时长**（支持翻页 `n`/`p`、显示全部 `a`、退出 `q`）。
+3. 输入 Episode ID，展示该 episode 详情与第 0 帧起始状态预览。
+4. **[确认 1/3]** 二次确认所选 episode → 单次发布第 0 帧同步到起始状态。
+5. **确认播放频率**：输入本次播放频率（Hz），直接回车使用数据集默认 `fps`（或 `--fps` 指定值），并显示预计播放时长。
+6. **[确认 2/3]** 确认以该频率开始执行整条轨迹（按 `Ctrl-C` 可随时中止）。
+7. **[确认 3/3]** 确认回到配置中指定的 `home_position` 初始状态；若开启录制则自动保存 `replay_ep<id>_<timestamp>.csv`，随后返回列表继续选择或退出。
 
 ## 配置文件说明
 
 参考内置默认配置 [src/lerobot_replay/configs/galaxea_r1lite.yaml](src/lerobot_replay/configs/galaxea_r1lite.yaml)。每个 `target` 支持：
 
 - `name` / `topic` / `msg_type`（默认 `sensor_msgs/msg/JointState`）
+- `feedback_topic` / `feedback_msg_type`：可选，开启日志录制时通过 rosbridge 订阅对应反馈话题，与下发目标同步记录到 CSV（含 `fb_<name>_age_ms` 反馈新鲜度）
 - `feature`：parquet 中的特征列名（默认 `action`）
 - `start_feature`：可选，同步起点时使用的特征列名（默认同 `feature`，也可设为 `observation.state`）
 - `indices` 或 `names`（二选一；都不写则取整列）：按数组下标或按 `meta/info.json` 中的特征 `names` 匹配维度

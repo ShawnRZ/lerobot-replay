@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -11,14 +12,31 @@ from typing import Protocol
 
 import numpy as np
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .dataset import EpisodeTrajectory, ResolvedTarget
+
+DEFAULT_FEEDBACK_THROTTLE_MS = 10
+
+
+@dataclass(frozen=True)
+class FeedbackSample:
+    position: tuple[float, ...]
+    recv_time_ns: int
+    msg_stamp_ns: int | None = None
 
 
 class PublisherClient(Protocol):
     async def connect(self) -> None: ...
     async def advertise(self, topic: str, msg_type: str) -> None: ...
+    async def subscribe(
+        self,
+        topic: str,
+        msg_type: str,
+        *,
+        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+    ) -> None: ...
+    def get_latest_feedback(self, topic: str) -> FeedbackSample | None: ...
     async def publish_joint_state(
         self,
         topic: str,
@@ -64,6 +82,37 @@ def build_joint_state_message(
     }
 
 
+def _parse_feedback_sample(
+    msg: object,
+    recv_time_ns: int,
+) -> FeedbackSample | None:
+    if not isinstance(msg, dict):
+        return None
+    raw_pos = msg.get("position")
+    if not isinstance(raw_pos, list):
+        return None
+    try:
+        position = tuple(float(v) for v in raw_pos)
+    except (TypeError, ValueError):
+        return None
+
+    msg_stamp_ns: int | None = None
+    header = msg.get("header")
+    if isinstance(header, dict):
+        stamp = header.get("stamp")
+        if isinstance(stamp, dict):
+            sec = stamp.get("sec")
+            nanosec = stamp.get("nanosec")
+            if isinstance(sec, int) and isinstance(nanosec, int):
+                msg_stamp_ns = sec * 1_000_000_000 + nanosec
+
+    return FeedbackSample(
+        position=position,
+        recv_time_ns=recv_time_ns,
+        msg_stamp_ns=msg_stamp_ns,
+    )
+
+
 class RosbridgeClient:
     """基于 websockets 的轻量 Rosbridge v2 JSON 客户端。"""
 
@@ -72,6 +121,9 @@ class RosbridgeClient:
         self.connect_timeout_s = connect_timeout_s
         self._ws: ClientConnection | None = None
         self._advertised: list[str] = []
+        self._subscribed: list[str] = []
+        self._latest_feedback: dict[str, FeedbackSample] = {}
+        self._recv_task: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
         self._ws = await connect(
@@ -93,6 +145,50 @@ class RosbridgeClient:
         await ws.send(json.dumps(payload))
         if topic not in self._advertised:
             self._advertised.append(topic)
+
+    async def subscribe(
+        self,
+        topic: str,
+        msg_type: str,
+        *,
+        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+    ) -> None:
+        ws = self._require_ws()
+        if self._recv_task is None:
+            self._recv_task = asyncio.create_task(self._recv_loop(ws))
+        payload: dict[str, object] = {
+            "op": "subscribe",
+            "topic": topic,
+            "type": msg_type,
+        }
+        if throttle_rate_ms > 0:
+            payload["throttle_rate"] = throttle_rate_ms
+        await ws.send(json.dumps(payload))
+        if topic not in self._subscribed:
+            self._subscribed.append(topic)
+
+    async def _recv_loop(self, ws: ClientConnection) -> None:
+        try:
+            async for raw in ws:
+                if not isinstance(raw, (str, bytes)):
+                    continue
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict) or data.get("op") != "publish":
+                    continue
+                topic = data.get("topic")
+                if not isinstance(topic, str) or topic not in self._subscribed:
+                    continue
+                sample = _parse_feedback_sample(data.get("msg"), time.time_ns())
+                if sample is not None:
+                    self._latest_feedback[topic] = sample
+        except (ConnectionClosed, asyncio.CancelledError):
+            return
+
+    def get_latest_feedback(self, topic: str) -> FeedbackSample | None:
+        return self._latest_feedback.get(topic)
 
     async def publish_joint_state(
         self,
@@ -117,31 +213,63 @@ class RosbridgeClient:
     async def close(self) -> None:
         ws = self._ws
         self._ws = None
+        recv_task = self._recv_task
+        self._recv_task = None
         if ws is None:
             return
         try:
+            for topic in list(self._subscribed):
+                try:
+                    await ws.send(json.dumps({"op": "unsubscribe", "topic": topic}))
+                except (WebSocketException, OSError):
+                    break
             for topic in list(self._advertised):
                 try:
                     await ws.send(json.dumps({"op": "unadvertise", "topic": topic}))
                 except (WebSocketException, OSError):
                     break
         finally:
+            self._subscribed.clear()
             self._advertised.clear()
             await ws.close()
+            if recv_task is not None:
+                recv_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await recv_task
 
 
 class DryRunClient:
     """不连网、不发送真机指令的模拟客户端。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        feedback_override: Mapping[str, FeedbackSample] | None = None,
+    ) -> None:
         self.advertised: list[tuple[str, str]] = []
+        self.subscribed: list[tuple[str, str]] = []
         self.published: list[tuple[str, list[float]]] = []
+        self._feedback: dict[str, FeedbackSample] = (
+            dict(feedback_override) if feedback_override is not None else {}
+        )
 
     async def connect(self) -> None:
         return None
 
     async def advertise(self, topic: str, msg_type: str) -> None:
         self.advertised.append((topic, msg_type))
+
+    async def subscribe(
+        self,
+        topic: str,
+        msg_type: str,
+        *,
+        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+    ) -> None:
+        del throttle_rate_ms
+        self.subscribed.append((topic, msg_type))
+
+    def get_latest_feedback(self, topic: str) -> FeedbackSample | None:
+        return self._feedback.get(topic)
 
     async def publish_joint_state(
         self,
@@ -166,11 +294,36 @@ async def advertise_targets(
         await client.advertise(rt.config.topic, rt.config.msg_type)
 
 
+async def subscribe_feedback_targets(
+    client: PublisherClient,
+    targets: Sequence[ResolvedTarget],
+) -> list[str]:
+    subscribed_topics: list[str] = []
+    for rt in targets:
+        fb_topic = rt.config.feedback_topic
+        if fb_topic is not None and fb_topic not in subscribed_topics:
+            await client.subscribe(fb_topic, rt.config.feedback_msg_type)
+            subscribed_topics.append(fb_topic)
+    return subscribed_topics
+
+
+def collect_target_feedbacks(
+    client: PublisherClient,
+    targets: Sequence[ResolvedTarget],
+) -> dict[str, FeedbackSample | None]:
+    result: dict[str, FeedbackSample | None] = {}
+    for rt in targets:
+        fb_topic = rt.config.feedback_topic
+        if fb_topic is not None:
+            result[rt.config.name] = client.get_latest_feedback(fb_topic)
+    return result
+
+
 async def publish_positions(
     client: PublisherClient,
     targets: Sequence[ResolvedTarget],
     positions: Mapping[str, Sequence[float] | np.ndarray],
-) -> None:
+) -> int:
     stamp_ns = time.time_ns()
     for rt in targets:
         pos = positions[rt.config.name]
@@ -181,6 +334,7 @@ async def publish_positions(
             joint_names=rt.config.joint_names,
             stamp_ns=stamp_ns,
         )
+    return stamp_ns
 
 
 async def replay_trajectory(
@@ -189,6 +343,7 @@ async def replay_trajectory(
     trajectory: EpisodeTrajectory,
     *,
     on_progress: Callable[[int, int, float], None] | None = None,
+    on_frame: Callable[[int, int, float, dict[str, np.ndarray]], None] | None = None,
 ) -> ReplayStats:
     """按单调时钟固定帧率发布整条轨迹。"""
     total = trajectory.num_frames
@@ -211,10 +366,13 @@ async def replay_trajectory(
                 rt.config.name: trajectory.frames[rt.config.name][step]
                 for rt in targets
             }
-            await publish_positions(client, targets, frame_positions)
+            stamp_ns = await publish_positions(client, targets, frame_positions)
+            elapsed_now = time.monotonic() - start_t
+            if on_frame is not None:
+                on_frame(step, stamp_ns, elapsed_now, frame_positions)
             sent = step + 1
             if on_progress is not None:
-                on_progress(sent, total, time.monotonic() - start_t)
+                on_progress(sent, total, elapsed_now)
     except (asyncio.CancelledError, KeyboardInterrupt):
         interrupted = True
 

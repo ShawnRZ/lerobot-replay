@@ -23,6 +23,8 @@ def test_load_default_galaxea_config() -> None:
     ]
     assert cfg.targets[0].indices == (0, 1, 2, 3, 4, 5)
     assert cfg.targets[0].home_position == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert cfg.targets[0].feedback_topic == "/hdas/feedback_arm_left"
+    assert cfg.targets[1].feedback_topic == "/hdas/feedback_gripper_left"
 
 
 def test_reject_both_indices_and_names(tmp_path: Path) -> None:
