@@ -11,7 +11,9 @@ import yaml
 
 DEFAULT_ROSBRIDGE_URL = "ws://10.20.70.203:9090"
 DEFAULT_CONNECT_TIMEOUT_S = 5.0
-DEFAULT_MSG_TYPE = "sensor_msgs/msg/JointState"
+JOINT_STATE_MSG_TYPE = "sensor_msgs/msg/JointState"
+POSE_STAMPED_MSG_TYPE = "geometry_msgs/msg/PoseStamped"
+SUPPORTED_RECORD_MSG_TYPES = frozenset({JOINT_STATE_MSG_TYPE, POSE_STAMPED_MSG_TYPE})
 
 
 @dataclass(frozen=True)
@@ -25,9 +27,7 @@ class TargetConfig:
     name: str
     topic: str
     home_position: tuple[float, ...]
-    msg_type: str = DEFAULT_MSG_TYPE
-    feedback_topic: str | None = None
-    feedback_msg_type: str = DEFAULT_MSG_TYPE
+    msg_type: str = JOINT_STATE_MSG_TYPE
     feature: str = "action"
     start_feature: str | None = None
     indices: tuple[int, ...] | None = None
@@ -42,9 +42,18 @@ class TargetConfig:
 
 
 @dataclass(frozen=True)
+class RecordConfig:
+    name: str
+    topic: str
+    msg_type: str = JOINT_STATE_MSG_TYPE
+    dim: int | None = None
+
+
+@dataclass(frozen=True)
 class ReplayConfig:
     rosbridge: RosbridgeConfig
     targets: tuple[TargetConfig, ...]
+    records: tuple[RecordConfig, ...] = ()
 
 
 def default_config_path() -> Path:
@@ -105,6 +114,52 @@ def _parse_optional_str_list(value: Any, field_name: str) -> tuple[str, ...] | N
     return tuple(items)
 
 
+def _parse_records(raw_records: Any) -> tuple[RecordConfig, ...]:
+    if raw_records is None:
+        return ()
+    if not isinstance(raw_records, list):
+        raise TypeError("records 必须为列表")
+
+    seen_names: set[str] = set()
+    records: list[RecordConfig] = []
+    for idx, item in enumerate(raw_records):
+        ctx = f"records[{idx}]"
+        if not isinstance(item, dict):
+            raise TypeError(f"{ctx} 必须为映射对象")
+
+        name = _require_str(item, "name", ctx)
+        if name in seen_names:
+            raise ValueError(f"records 中存在重复名称: {name}")
+        seen_names.add(name)
+
+        topic = _require_str(item, "topic", ctx)
+        msg_type = str(item.get("msg_type", JOINT_STATE_MSG_TYPE)).strip()
+        if msg_type not in SUPPORTED_RECORD_MSG_TYPES:
+            supported = ", ".join(sorted(SUPPORTED_RECORD_MSG_TYPES))
+            raise ValueError(
+                f"{ctx}.msg_type 不支持 {msg_type!r}。支持的类型: {supported}"
+            )
+
+        raw_dim = item.get("dim")
+        dim: int | None = None
+        if msg_type == JOINT_STATE_MSG_TYPE:
+            if (
+                isinstance(raw_dim, bool)
+                or not isinstance(raw_dim, int)
+                or raw_dim <= 0
+            ):
+                raise ValueError(
+                    f"{ctx}.dim 在 {JOINT_STATE_MSG_TYPE} 类型下必须为正整数"
+                )
+            dim = raw_dim
+        elif raw_dim is not None:
+            raise ValueError(f"{ctx}.dim 仅适用于 {JOINT_STATE_MSG_TYPE}")
+
+        records.append(RecordConfig(name=name, topic=topic, msg_type=msg_type, dim=dim))
+
+    return tuple(records)
+
+
 def load_config(path: Path) -> ReplayConfig:
     """从 YAML 文件加载并校验重放配置。"""
     if not path.is_file():
@@ -146,23 +201,9 @@ def load_config(path: Path) -> ReplayConfig:
         seen_names.add(name)
 
         topic = _require_str(item, "topic", ctx)
-        msg_type = str(item.get("msg_type", DEFAULT_MSG_TYPE)).strip()
+        msg_type = str(item.get("msg_type", JOINT_STATE_MSG_TYPE)).strip()
         if not msg_type:
             raise ValueError(f"{ctx}.msg_type 不能为空")
-
-        feedback_topic_raw = item.get("feedback_topic")
-        feedback_topic: str | None = None
-        if feedback_topic_raw is not None:
-            if (
-                not isinstance(feedback_topic_raw, str)
-                or not feedback_topic_raw.strip()
-            ):
-                raise ValueError(f"{ctx}.feedback_topic 必须为非空字符串")
-            feedback_topic = feedback_topic_raw.strip()
-
-        feedback_msg_type = str(item.get("feedback_msg_type", DEFAULT_MSG_TYPE)).strip()
-        if not feedback_msg_type:
-            raise ValueError(f"{ctx}.feedback_msg_type 不能为空")
 
         feature = str(item.get("feature", "action")).strip()
         if not feature:
@@ -205,8 +246,6 @@ def load_config(path: Path) -> ReplayConfig:
                 topic=topic,
                 home_position=home_position,
                 msg_type=msg_type,
-                feedback_topic=feedback_topic,
-                feedback_msg_type=feedback_msg_type,
                 feature=feature,
                 start_feature=start_feature,
                 indices=indices,
@@ -217,4 +256,9 @@ def load_config(path: Path) -> ReplayConfig:
             )
         )
 
-    return ReplayConfig(rosbridge=rosbridge_cfg, targets=tuple(targets))
+    records = _parse_records(raw.get("records"))
+    return ReplayConfig(
+        rosbridge=rosbridge_cfg,
+        targets=tuple(targets),
+        records=records,
+    )

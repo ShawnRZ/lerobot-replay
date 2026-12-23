@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from lerobot_replay.config import default_config_path, load_config
+from lerobot_replay.config import (
+    JOINT_STATE_MSG_TYPE,
+    POSE_STAMPED_MSG_TYPE,
+    default_config_path,
+    load_config,
+)
 
 
 def test_load_default_galaxea_config() -> None:
@@ -23,8 +28,18 @@ def test_load_default_galaxea_config() -> None:
     ]
     assert cfg.targets[0].indices == (0, 1, 2, 3, 4, 5)
     assert cfg.targets[0].home_position == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    assert cfg.targets[0].feedback_topic == "/hdas/feedback_arm_left"
-    assert cfg.targets[1].feedback_topic == "/hdas/feedback_gripper_left"
+    assert [r.name for r in cfg.records] == [
+        "arm_left",
+        "gripper_left",
+        "arm_right",
+        "gripper_right",
+        "ee_pose_left",
+        "ee_pose_right",
+    ]
+    assert cfg.records[0].msg_type == JOINT_STATE_MSG_TYPE
+    assert cfg.records[0].dim == 6
+    assert cfg.records[4].msg_type == POSE_STAMPED_MSG_TYPE
+    assert cfg.records[4].dim is None
 
 
 def test_reject_both_indices_and_names(tmp_path: Path) -> None:
@@ -60,6 +75,46 @@ targets:
         load_config(p)
 
 
+def test_reject_joint_state_record_without_dim(tmp_path: Path) -> None:
+    p = tmp_path / "bad_rec.yaml"
+    p.write_text(
+        """
+targets:
+  - name: arm
+    topic: /arm
+    indices: [0]
+    home_position: [0.0]
+records:
+  - name: arm_fb
+    topic: /hdas/arm
+    msg_type: sensor_msgs/msg/JointState
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="dim"):
+        load_config(p)
+
+
+def test_reject_unsupported_record_msg_type(tmp_path: Path) -> None:
+    p = tmp_path / "bad_rec_type.yaml"
+    p.write_text(
+        """
+targets:
+  - name: arm
+    topic: /arm
+    indices: [0]
+    home_position: [0.0]
+records:
+  - name: weird
+    topic: /weird
+    msg_type: std_msgs/msg/String
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="不支持"):
+        load_config(p)
+
+
 def test_accept_names_and_scale_offset(tmp_path: Path) -> None:
     p = tmp_path / "names.yaml"
     p.write_text(
@@ -87,3 +142,4 @@ targets:
     assert t.names == ("g0",)
     assert t.scale == 100.0
     assert t.offset == -5.0
+    assert cfg.records == ()

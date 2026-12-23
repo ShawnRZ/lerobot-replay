@@ -49,12 +49,14 @@ lerobot-replay /path/to/lerobot_v3_dataset --dry-run
 
 ## 配置文件说明
 
-参考内置默认配置 [src/lerobot_replay/configs/galaxea_r1lite.yaml](src/lerobot_replay/configs/galaxea_r1lite.yaml)。每个 `target` 支持：
+参考内置默认配置 [src/lerobot_replay/configs/galaxea_r1lite.yaml](src/lerobot_replay/configs/galaxea_r1lite.yaml)。配置分为控制目标 `targets` 和日志录制 `records` 两部分：
 
-- `name` / `topic` / `msg_type`（默认 `sensor_msgs/msg/JointState`）
-- `feedback_topic` / `feedback_msg_type`：可选，开启日志录制时通过 rosbridge 订阅对应反馈话题，与下发目标同步记录到 CSV（含 `fb_<name>_age_ms` 反馈新鲜度）
-- `feature`：parquet 中的特征列名（默认 `action`）
-- `start_feature`：可选，同步起点时使用的特征列名（默认同 `feature`，也可设为 `observation.state`）
-- `indices` 或 `names`（二选一；都不写则取整列）：按数组下标或按 `meta/info.json` 中的特征 `names` 匹配维度
-- `scale` / `offset`：发送前做线性变换 `raw * scale + offset`
-- `home_position`：执行完成后确认回位时发送的固定目标位置
+- **`targets`（控制下发）**：
+  - `name` / `topic` / `msg_type`（默认 `sensor_msgs/msg/JointState`）
+  - `feature`：parquet 中的特征列名（默认 `action`）
+  - `start_feature`：可选，同步起点时使用的特征列名（默认同 `feature`，也可设为 `observation.state`）
+  - `indices` 或 `names`（二选一；都不写则取整列）：按数组下标或按 `meta/info.json` 中的特征 `names` 匹配维度
+  - `scale` / `offset`：发送前做线性变换 `raw * scale + offset`
+  - `home_position`：执行完成后确认回位时发送的固定目标位置
+- **`records`（日志录制，可选）**：
+  - 支持 `sensor_msgs/msg/JointState`（需指定 `dim`，记录 `rec_<name>_0..`）与 `geometry_msgs/msg/PoseStamped`（记录 `x, y, z, qx, qy, qz, qw, roll, pitch, yaw`），同时每项附带 `rec_<name>_age_ms` 反馈新鲜度。

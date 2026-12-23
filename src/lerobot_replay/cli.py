@@ -24,7 +24,14 @@ from rich.progress import (
 from rich.table import Table
 from websockets.exceptions import WebSocketException
 
-from .config import ReplayConfig, default_config_path, load_config
+from .config import (
+    JOINT_STATE_MSG_TYPE,
+    POSE_STAMPED_MSG_TYPE,
+    RecordConfig,
+    ReplayConfig,
+    default_config_path,
+    load_config,
+)
 from .dataset import EpisodeInfo, EpisodeTrajectory, LeRobotV3Dataset, ResolvedTarget
 from .logger import EpisodeCsvLogger
 from .rosbridge import (
@@ -32,10 +39,10 @@ from .rosbridge import (
     PublisherClient,
     RosbridgeClient,
     advertise_targets,
-    collect_target_feedbacks,
+    collect_records,
     publish_positions,
     replay_trajectory,
-    subscribe_feedback_targets,
+    subscribe_records,
 )
 
 PAGE_SIZE = 25
@@ -154,6 +161,7 @@ def _render_overview(
     dataset: LeRobotV3Dataset,
     config_path: Path,
     resolved_targets: tuple[ResolvedTarget, ...],
+    records: tuple[RecordConfig, ...],
     rosbridge_url: str,
     effective_fps: float,
     dry_run: bool,
@@ -180,10 +188,9 @@ def _render_overview(
         Panel("\n".join(lines), title="LeRobot v3 轨迹重放", border_style="cyan")
     )
 
-    map_table = Table(title="特征 -> ROS 话题映射", show_lines=False)
+    map_table = Table(title="特征 -> ROS 控制话题映射 (targets)", show_lines=False)
     map_table.add_column("名称", style="bold")
     map_table.add_column("目标话题", style="cyan")
-    map_table.add_column("反馈话题", style="blue")
     map_table.add_column("特征列", style="green")
     map_table.add_column("维度索引")
     map_table.add_column("初始位置 (home_position)")
@@ -196,12 +203,27 @@ def _render_overview(
         map_table.add_row(
             rt.config.name,
             rt.config.topic,
-            rt.config.feedback_topic or "-",
             feat_desc,
             str(list(rt.indices)),
             _format_vector(rt.config.home_position),
         )
     console.print(map_table)
+
+    if records:
+        rec_table = Table(title="日志录制话题 (records)", show_lines=False)
+        rec_table.add_column("名称", style="bold")
+        rec_table.add_column("话题", style="blue")
+        rec_table.add_column("消息类型", style="green")
+        rec_table.add_column("记录字段")
+        for rec in records:
+            if rec.msg_type == JOINT_STATE_MSG_TYPE:
+                fields_desc = f"position[0..{(rec.dim or 1) - 1}]"
+            elif rec.msg_type == POSE_STAMPED_MSG_TYPE:
+                fields_desc = "x, y, z, qx, qy, qz, qw, roll, pitch, yaw"
+            else:
+                fields_desc = "-"
+            rec_table.add_row(rec.name, rec.topic, rec.msg_type, fields_desc)
+        console.print(rec_table)
 
 
 def _render_episodes_table(
@@ -325,6 +347,7 @@ async def _run_interactive(
         dataset,
         config_path,
         resolved_targets,
+        config.records,
         rosbridge_url,
         effective_fps,
         dry_run,
@@ -348,14 +371,14 @@ async def _run_interactive(
     await client.connect()
     await advertise_targets(client, resolved_targets)
     if log_dir is not None:
-        fb_topics = await subscribe_feedback_targets(client, resolved_targets)
-        if fb_topics:
+        rec_topics = await subscribe_records(client, config.records)
+        if rec_topics:
             console.print(
-                f"[green]连接成功，已注册所有目标话题并订阅 {len(fb_topics)} 个反馈话题。[/green]\n"
+                f"[green]连接成功，已注册所有目标话题并订阅 {len(rec_topics)} 个录制话题。[/green]\n"
             )
         else:
             console.print(
-                "[green]连接成功，已注册所有目标话题（未配置 feedback_topic，仅记录下发命令）。[/green]\n"
+                "[green]连接成功，已注册所有目标话题（未配置 records，仅记录下发命令）。[/green]\n"
             )
     else:
         console.print("[green]连接成功，已注册所有目标话题。[/green]\n")
@@ -387,7 +410,12 @@ async def _run_interactive(
                 continue
 
             episode_logger = (
-                EpisodeCsvLogger(log_dir, selected.episode_index, resolved_targets)
+                EpisodeCsvLogger(
+                    log_dir,
+                    selected.episode_index,
+                    resolved_targets,
+                    config.records,
+                )
                 if log_dir is not None
                 else None
             )
@@ -402,7 +430,7 @@ async def _run_interactive(
                         wall_time_ns=sync_stamp_ns,
                         elapsed_s=0.0,
                         commands=trajectory.start_positions,
-                        feedbacks=collect_target_feedbacks(client, resolved_targets),
+                        records=collect_records(client, config.records),
                     )
                 console.print(
                     f"[green]已发送 Episode {selected.episode_index} 起始状态到所有目标话题。[/green]"
@@ -470,9 +498,7 @@ async def _run_interactive(
                                     wall_time_ns=wall_time_ns,
                                     elapsed_s=elapsed_s,
                                     commands=frame_positions,
-                                    feedbacks=collect_target_feedbacks(
-                                        client, resolved_targets
-                                    ),
+                                    records=collect_records(client, config.records),
                                 )
 
                         stats = await replay_trajectory(
@@ -509,9 +535,7 @@ async def _run_interactive(
                             wall_time_ns=home_stamp_ns,
                             elapsed_s=0.0,
                             commands=home_positions,
-                            feedbacks=collect_target_feedbacks(
-                                client, resolved_targets
-                            ),
+                            records=collect_records(client, config.records),
                         )
                     console.print("[green]已发送初始状态 (home_position)：[/green]")
                     for rt in resolved_targets:

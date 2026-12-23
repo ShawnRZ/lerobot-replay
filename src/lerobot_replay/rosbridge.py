@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -14,14 +15,28 @@ import numpy as np
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from .config import JOINT_STATE_MSG_TYPE, POSE_STAMPED_MSG_TYPE, RecordConfig
 from .dataset import EpisodeTrajectory, ResolvedTarget
 
-DEFAULT_FEEDBACK_THROTTLE_MS = 10
+DEFAULT_RECORD_THROTTLE_MS = 10
+
+POSE_FIELD_SUFFIXES = (
+    "x",
+    "y",
+    "z",
+    "qx",
+    "qy",
+    "qz",
+    "qw",
+    "roll",
+    "pitch",
+    "yaw",
+)
 
 
 @dataclass(frozen=True)
-class FeedbackSample:
-    position: tuple[float, ...]
+class RecordSample:
+    values: tuple[float, ...]
     recv_time_ns: int
     msg_stamp_ns: int | None = None
 
@@ -34,9 +49,9 @@ class PublisherClient(Protocol):
         topic: str,
         msg_type: str,
         *,
-        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+        throttle_rate_ms: int = DEFAULT_RECORD_THROTTLE_MS,
     ) -> None: ...
-    def get_latest_feedback(self, topic: str) -> FeedbackSample | None: ...
+    def get_latest_record(self, topic: str) -> RecordSample | None: ...
     async def publish_joint_state(
         self,
         topic: str,
@@ -62,6 +77,32 @@ class ReplayStats:
         return (self.sent_frames - 1) / self.elapsed_s
 
 
+def quaternion_to_euler_xyz(
+    qx: float, qy: float, qz: float, qw: float
+) -> tuple[float, float, float]:
+    """将四元数 (x, y, z, w) 转为标准 ROS XYZ 外旋 / ZYX 内旋欧拉角 (roll, pitch, yaw)，单位 rad。"""
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm > 0.0:
+        qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+
+    sinp = 2.0 * (qw * qy - qz * qx)
+    if sinp >= 1.0 - 1e-12:
+        return 0.0, math.pi / 2, -2.0 * math.atan2(qx, qw)
+    if sinp <= -1.0 + 1e-12:
+        return 0.0, -math.pi / 2, 2.0 * math.atan2(qx, qw)
+
+    sinr_cosp = 2.0 * (qw * qx + qy * qz)
+    cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+
+    pitch = math.asin(sinp)
+
+    siny_cosp = 2.0 * (qw * qz + qx * qy)
+    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
+    yaw = math.atan2(siny_cosp, cosy_cosp)
+    return roll, pitch, yaw
+
+
 def build_joint_state_message(
     position: Sequence[float],
     *,
@@ -82,21 +123,7 @@ def build_joint_state_message(
     }
 
 
-def _parse_feedback_sample(
-    msg: object,
-    recv_time_ns: int,
-) -> FeedbackSample | None:
-    if not isinstance(msg, dict):
-        return None
-    raw_pos = msg.get("position")
-    if not isinstance(raw_pos, list):
-        return None
-    try:
-        position = tuple(float(v) for v in raw_pos)
-    except (TypeError, ValueError):
-        return None
-
-    msg_stamp_ns: int | None = None
+def _extract_header_stamp_ns(msg: dict[str, object]) -> int | None:
     header = msg.get("header")
     if isinstance(header, dict):
         stamp = header.get("stamp")
@@ -104,13 +131,59 @@ def _parse_feedback_sample(
             sec = stamp.get("sec")
             nanosec = stamp.get("nanosec")
             if isinstance(sec, int) and isinstance(nanosec, int):
-                msg_stamp_ns = sec * 1_000_000_000 + nanosec
+                return sec * 1_000_000_000 + nanosec
+    return None
 
-    return FeedbackSample(
-        position=position,
-        recv_time_ns=recv_time_ns,
-        msg_stamp_ns=msg_stamp_ns,
-    )
+
+def parse_record_sample(
+    msg_type: str,
+    msg: object,
+    recv_time_ns: int,
+) -> RecordSample | None:
+    if not isinstance(msg, dict):
+        return None
+    msg_stamp_ns = _extract_header_stamp_ns(msg)
+
+    if msg_type == JOINT_STATE_MSG_TYPE:
+        raw_pos = msg.get("position")
+        if not isinstance(raw_pos, list):
+            return None
+        try:
+            values = tuple(float(v) for v in raw_pos)
+        except (TypeError, ValueError):
+            return None
+        return RecordSample(
+            values=values,
+            recv_time_ns=recv_time_ns,
+            msg_stamp_ns=msg_stamp_ns,
+        )
+
+    if msg_type == POSE_STAMPED_MSG_TYPE:
+        pose = msg.get("pose")
+        if not isinstance(pose, dict):
+            return None
+        pos = pose.get("position")
+        ori = pose.get("orientation")
+        if not isinstance(pos, dict) or not isinstance(ori, dict):
+            return None
+        try:
+            x = float(pos["x"])
+            y = float(pos["y"])
+            z = float(pos["z"])
+            qx = float(ori["x"])
+            qy = float(ori["y"])
+            qz = float(ori["z"])
+            qw = float(ori["w"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        roll, pitch, yaw = quaternion_to_euler_xyz(qx, qy, qz, qw)
+        return RecordSample(
+            values=(x, y, z, qx, qy, qz, qw, roll, pitch, yaw),
+            recv_time_ns=recv_time_ns,
+            msg_stamp_ns=msg_stamp_ns,
+        )
+
+    return None
 
 
 class RosbridgeClient:
@@ -121,8 +194,8 @@ class RosbridgeClient:
         self.connect_timeout_s = connect_timeout_s
         self._ws: ClientConnection | None = None
         self._advertised: list[str] = []
-        self._subscribed: list[str] = []
-        self._latest_feedback: dict[str, FeedbackSample] = {}
+        self._subscribed: dict[str, str] = {}
+        self._latest_records: dict[str, RecordSample] = {}
         self._recv_task: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
@@ -151,11 +224,12 @@ class RosbridgeClient:
         topic: str,
         msg_type: str,
         *,
-        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+        throttle_rate_ms: int = DEFAULT_RECORD_THROTTLE_MS,
     ) -> None:
         ws = self._require_ws()
         if self._recv_task is None:
             self._recv_task = asyncio.create_task(self._recv_loop(ws))
+        self._subscribed[topic] = msg_type
         payload: dict[str, object] = {
             "op": "subscribe",
             "topic": topic,
@@ -164,8 +238,6 @@ class RosbridgeClient:
         if throttle_rate_ms > 0:
             payload["throttle_rate"] = throttle_rate_ms
         await ws.send(json.dumps(payload))
-        if topic not in self._subscribed:
-            self._subscribed.append(topic)
 
     async def _recv_loop(self, ws: ClientConnection) -> None:
         try:
@@ -179,16 +251,19 @@ class RosbridgeClient:
                 if not isinstance(data, dict) or data.get("op") != "publish":
                     continue
                 topic = data.get("topic")
-                if not isinstance(topic, str) or topic not in self._subscribed:
+                if not isinstance(topic, str):
                     continue
-                sample = _parse_feedback_sample(data.get("msg"), time.time_ns())
+                msg_type = self._subscribed.get(topic)
+                if msg_type is None:
+                    continue
+                sample = parse_record_sample(msg_type, data.get("msg"), time.time_ns())
                 if sample is not None:
-                    self._latest_feedback[topic] = sample
+                    self._latest_records[topic] = sample
         except (ConnectionClosed, asyncio.CancelledError):
             return
 
-    def get_latest_feedback(self, topic: str) -> FeedbackSample | None:
-        return self._latest_feedback.get(topic)
+    def get_latest_record(self, topic: str) -> RecordSample | None:
+        return self._latest_records.get(topic)
 
     async def publish_joint_state(
         self,
@@ -243,13 +318,13 @@ class DryRunClient:
 
     def __init__(
         self,
-        feedback_override: Mapping[str, FeedbackSample] | None = None,
+        record_override: Mapping[str, RecordSample] | None = None,
     ) -> None:
         self.advertised: list[tuple[str, str]] = []
         self.subscribed: list[tuple[str, str]] = []
         self.published: list[tuple[str, list[float]]] = []
-        self._feedback: dict[str, FeedbackSample] = (
-            dict(feedback_override) if feedback_override is not None else {}
+        self._records: dict[str, RecordSample] = (
+            dict(record_override) if record_override is not None else {}
         )
 
     async def connect(self) -> None:
@@ -263,13 +338,13 @@ class DryRunClient:
         topic: str,
         msg_type: str,
         *,
-        throttle_rate_ms: int = DEFAULT_FEEDBACK_THROTTLE_MS,
+        throttle_rate_ms: int = DEFAULT_RECORD_THROTTLE_MS,
     ) -> None:
         del throttle_rate_ms
         self.subscribed.append((topic, msg_type))
 
-    def get_latest_feedback(self, topic: str) -> FeedbackSample | None:
-        return self._feedback.get(topic)
+    def get_latest_record(self, topic: str) -> RecordSample | None:
+        return self._records.get(topic)
 
     async def publish_joint_state(
         self,
@@ -294,29 +369,23 @@ async def advertise_targets(
         await client.advertise(rt.config.topic, rt.config.msg_type)
 
 
-async def subscribe_feedback_targets(
+async def subscribe_records(
     client: PublisherClient,
-    targets: Sequence[ResolvedTarget],
+    records: Sequence[RecordConfig],
 ) -> list[str]:
     subscribed_topics: list[str] = []
-    for rt in targets:
-        fb_topic = rt.config.feedback_topic
-        if fb_topic is not None and fb_topic not in subscribed_topics:
-            await client.subscribe(fb_topic, rt.config.feedback_msg_type)
-            subscribed_topics.append(fb_topic)
+    for rec in records:
+        if rec.topic not in subscribed_topics:
+            await client.subscribe(rec.topic, rec.msg_type)
+            subscribed_topics.append(rec.topic)
     return subscribed_topics
 
 
-def collect_target_feedbacks(
+def collect_records(
     client: PublisherClient,
-    targets: Sequence[ResolvedTarget],
-) -> dict[str, FeedbackSample | None]:
-    result: dict[str, FeedbackSample | None] = {}
-    for rt in targets:
-        fb_topic = rt.config.feedback_topic
-        if fb_topic is not None:
-            result[rt.config.name] = client.get_latest_feedback(fb_topic)
-    return result
+    records: Sequence[RecordConfig],
+) -> dict[str, RecordSample | None]:
+    return {rec.name: client.get_latest_record(rec.topic) for rec in records}
 
 
 async def publish_positions(

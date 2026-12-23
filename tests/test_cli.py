@@ -19,17 +19,23 @@ rosbridge:
 targets:
   - name: arm
     topic: /motion_target/arm
-    feedback_topic: /hdas/feedback_arm
     feature: custom_action
     indices: [0, 1]
     home_position: [0.0, 0.0]
   - name: grip
     topic: /motion_target/grip
-    feedback_topic: /hdas/feedback_grip
     feature: custom_action
     indices: [2]
     scale: 100.0
     home_position: [0.0]
+records:
+  - name: arm
+    topic: /hdas/feedback_arm
+    msg_type: sensor_msgs/msg/JointState
+    dim: 2
+  - name: ee_pose
+    topic: /motion_control/pose_ee_arm
+    msg_type: geometry_msgs/msg/PoseStamped
 """,
         encoding="utf-8",
     )
