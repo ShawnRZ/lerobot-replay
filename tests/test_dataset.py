@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from lerobot_replay.config import TargetConfig
-from lerobot_replay.dataset import LeRobotV3Dataset
+from lerobot_replay.dataset import LeRobotV3Dataset, resample_trajectory
 
 
 def make_synthetic_v3_dataset(root: Path, *, fps: float = 20.0) -> Path:
@@ -155,3 +155,59 @@ def test_reject_missing_feature_name(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="找不到名称"):
         ds.resolve_targets(bad_target)
+
+
+def test_resample_trajectory_slow_motion_linear_interpolation(tmp_path: Path) -> None:
+    ds_root = make_synthetic_v3_dataset(tmp_path / "ds", fps=30.0)
+    ds = LeRobotV3Dataset(ds_root)
+    targets = (
+        TargetConfig(
+            name="arm",
+            topic="/arm",
+            feature="custom_action",
+            indices=(0, 1),
+            home_position=(0.0, 0.0),
+        ),
+        TargetConfig(
+            name="grip",
+            topic="/grip",
+            feature="custom_action",
+            indices=(2,),
+            scale=100.0,
+            home_position=(0.0,),
+        ),
+    )
+    resolved = ds.resolve_targets(targets)
+    traj = ds.load_episode(0, resolved)
+    # 原始 3 帧: arm=[[0.1, 0.2], [0.2, 0.3], [0.3, 0.4]], grip=[[0], [50], [100]]
+    # 0.5x 慢放且保持 30 Hz -> 5 帧，中间做线性插值
+    slow = resample_trajectory(traj, source_fps=30.0, publish_hz=30.0, speed=0.5)
+    assert slow.fps == 30.0
+    assert slow.num_frames == 5
+    np.testing.assert_allclose(
+        slow.frames["arm"],
+        [
+            [0.10, 0.20],
+            [0.15, 0.25],
+            [0.20, 0.30],
+            [0.25, 0.35],
+            [0.30, 0.40],
+        ],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        slow.frames["grip"][:, 0],
+        [0.0, 25.0, 50.0, 75.0, 100.0],
+        atol=1e-5,
+    )
+
+    # 1.0x 且 publish_hz == source_fps 原样返回
+    same = resample_trajectory(traj, source_fps=30.0, publish_hz=30.0, speed=1.0)
+    assert same.num_frames == 3
+    np.testing.assert_array_equal(same.frames["arm"], traj.frames["arm"])
+
+    # 2.0x 且 30 Hz -> 2 帧（首尾点）
+    fast = resample_trajectory(traj, source_fps=30.0, publish_hz=30.0, speed=2.0)
+    assert fast.num_frames == 2
+    np.testing.assert_allclose(fast.frames["arm"][0], [0.1, 0.2], atol=1e-6)
+    np.testing.assert_allclose(fast.frames["arm"][1], [0.3, 0.4], atol=1e-6)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,47 @@ class EpisodeTrajectory:
             return 0
         first = next(iter(self.frames.values()))
         return int(first.shape[0])
+
+
+def resample_trajectory(
+    trajectory: EpisodeTrajectory,
+    *,
+    source_fps: float,
+    publish_hz: float,
+    speed: float = 1.0,
+) -> EpisodeTrajectory:
+    """按播放速度倍率与目标下发频率对轨迹做时间拉伸和线性插值重采样。
+
+    - speed=0.5, publish_hz=source_fps: 半速慢放，通过帧间线性插值保持高频平滑下发。
+    - speed=1.0, publish_hz==source_fps: 原样返回，不做插值改动。
+    """
+    if not math.isfinite(source_fps) or source_fps <= 0:
+        raise ValueError("source_fps 必须为正有限数值")
+    if not math.isfinite(publish_hz) or publish_hz <= 0:
+        raise ValueError("publish_hz 必须为正有限数值")
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("speed 必须为正有限数值")
+
+    num_frames = trajectory.num_frames
+    if num_frames <= 1 or (
+        math.isclose(speed, 1.0, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(publish_hz, source_fps, rel_tol=0.0, abs_tol=1e-12)
+    ):
+        return replace(trajectory, fps=publish_hz)
+
+    out_intervals = max(1, round((num_frames - 1) * publish_hz / (source_fps * speed)))
+    out_frames = out_intervals + 1
+    u = np.linspace(0.0, float(num_frames - 1), out_frames, dtype=np.float64)
+    idx0 = np.floor(u).astype(np.int64)
+    idx1 = np.minimum(idx0 + 1, num_frames - 1)
+    alpha = (u - idx0)[:, None]
+
+    resampled_frames: dict[str, np.ndarray] = {}
+    for name, arr in trajectory.frames.items():
+        interp = (1.0 - alpha) * arr[idx0] + alpha * arr[idx1]
+        resampled_frames[name] = np.ascontiguousarray(interp, dtype=np.float64)
+
+    return replace(trajectory, fps=publish_hz, frames=resampled_frames)
 
 
 def _extract_feature_dim(feat_meta: dict[str, Any], feat_name: str) -> int:

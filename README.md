@@ -23,11 +23,12 @@ uv tool uninstall lerobot-replay
 # 使用内置默认配置（galaxea_r1lite.yaml）
 lerobot-replay /path/to/lerobot_v3_dataset
 
-# 指定自定义映射配置，或临时覆盖 rosbridge 地址 / 帧率
+# 指定自定义映射配置，或临时覆盖 rosbridge 地址 / 下发频率 / 播放倍速
 lerobot-replay /path/to/lerobot_v3_dataset \
   -c /path/to/my_robot.yaml \
   --url ws://10.126.126.100:9090 \
-  --fps 15
+  --fps 30 \
+  --speed 0.5
 
 # 空跑模式（不连网、不发送真机指令，走完整交互流程校验配置）
 lerobot-replay /path/to/lerobot_v3_dataset --dry-run
@@ -43,8 +44,8 @@ lerobot-replay /path/to/lerobot_v3_dataset --dry-run
 2. 列出所有 episode 的 **ID、帧数、时长**（支持翻页 `n`/`p`、显示全部 `a`、退出 `q`）。
 3. 输入 Episode ID，展示该 episode 详情与第 0 帧起始状态预览。
 4. **[确认 1/3]** 二次确认所选 episode → 单次发布第 0 帧同步到起始状态。
-5. **确认播放频率**：输入本次播放频率（Hz），直接回车使用数据集默认 `fps`（或 `--fps` 指定值），并显示预计播放时长。
-6. **[确认 2/3]** 确认以该频率开始执行整条轨迹（按 `Ctrl-C` 可随时中止）。
+5. **确认下发频率与播放倍速**：依次输入下发频率（Hz，默认取数据集 `fps`）和播放速度倍率（默认 `1.0`；例如输入 `0.5` 会在保持 30 Hz 高频下发的同时做帧间线性插值实现半速慢放），并显示重采样后的帧数与预计时长。
+6. **[确认 2/3]** 确认开始执行整条轨迹（按 `Ctrl-C` 可随时中止）。
 7. **[确认 3/3]** 确认回到配置中指定的 `home_position` 初始状态；若开启录制则自动保存 `replay_ep<id>_<timestamp>.csv`，随后返回列表继续选择或退出。
 
 ## 配置文件说明

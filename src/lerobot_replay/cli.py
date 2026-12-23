@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -32,7 +31,13 @@ from .config import (
     default_config_path,
     load_config,
 )
-from .dataset import EpisodeInfo, EpisodeTrajectory, LeRobotV3Dataset, ResolvedTarget
+from .dataset import (
+    EpisodeInfo,
+    EpisodeTrajectory,
+    LeRobotV3Dataset,
+    ResolvedTarget,
+    resample_trajectory,
+)
 from .logger import EpisodeCsvLogger
 from .rosbridge import (
     DryRunClient,
@@ -75,7 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--fps",
         type=float,
         default=None,
-        help="覆盖数据集默认播放帧率（例如设为 15 做半速播放）",
+        help="覆盖默认下发频率 Hz（默认取数据集 meta/info.json 的 fps）",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="默认播放速度倍率（默认 1.0，例如 0.5 表示半速慢放并做帧间插值）",
     )
     parser.add_argument(
         "--dry-run",
@@ -138,7 +149,7 @@ def _prompt_fps(console: Console, default_fps: float) -> float | None:
     while True:
         try:
             raw = console.input(
-                f"[bold yellow]请输入播放频率 (Hz)[/bold yellow] "
+                f"[bold yellow]请输入下发频率 (Hz)[/bold yellow] "
                 f"[dim]\\[默认 {default_fps:g}，直接回车使用默认值][/dim]: "
             ).strip()
         except EOFError:
@@ -151,7 +162,29 @@ def _prompt_fps(console: Console, default_fps: float) -> float | None:
             console.print(f"[red]无效频率: {raw!r}，请输入正数。[/red]")
             continue
         if not math.isfinite(value) or value <= 0:
-            console.print("[red]播放频率必须为正有限数值。[/red]")
+            console.print("[red]下发频率必须为正有限数值。[/red]")
+            continue
+        return value
+
+
+def _prompt_speed(console: Console, default_speed: float) -> float | None:
+    while True:
+        try:
+            raw = console.input(
+                f"[bold yellow]请输入播放速度倍率[/bold yellow] "
+                f"[dim]\\[默认 {default_speed:g}，例如 0.5 为半速慢放并插值，直接回车使用默认值][/dim]: "
+            ).strip()
+        except EOFError:
+            return None
+        if raw == "":
+            return default_speed
+        try:
+            value = float(raw)
+        except ValueError:
+            console.print(f"[red]无效倍率: {raw!r}，请输入正数。[/red]")
+            continue
+        if not math.isfinite(value) or value <= 0:
+            console.print("[red]播放速度倍率必须为正有限数值。[/red]")
             continue
         return value
 
@@ -340,6 +373,7 @@ async def _run_interactive(
     *,
     rosbridge_url: str,
     effective_fps: float,
+    default_speed: float,
     dry_run: bool,
 ) -> int:
     _render_overview(
@@ -436,22 +470,46 @@ async def _run_interactive(
                     f"[green]已发送 Episode {selected.episode_index} 起始状态到所有目标话题。[/green]"
                 )
 
-                # 播放前确认播放频率（默认数据集 fps / --fps）
-                playback_fps = _prompt_fps(console, effective_fps)
-                if playback_fps is None:
+                # 播放前确认下发频率与播放速度倍率（支持帧间线性插值慢放/重采样）
+                publish_hz = _prompt_fps(console, effective_fps)
+                speed = (
+                    _prompt_speed(console, default_speed)
+                    if publish_hz is not None
+                    else None
+                )
+                if publish_hz is None or speed is None:
                     confirm_play = False
                 else:
-                    trajectory = replace(trajectory, fps=playback_fps)
-                    est_duration = trajectory.num_frames / playback_fps
-                    console.print(
-                        f"[cyan]播放频率已设为 {playback_fps:g} Hz（共 {trajectory.num_frames} 帧，"
-                        f"预计耗时 {est_duration:.2f} s）[/cyan]"
+                    orig_frames = trajectory.num_frames
+                    trajectory = resample_trajectory(
+                        trajectory,
+                        source_fps=dataset.fps,
+                        publish_hz=publish_hz,
+                        speed=speed,
                     )
+                    est_duration = (
+                        (trajectory.num_frames - 1) / publish_hz
+                        if trajectory.num_frames > 1
+                        else 0.0
+                    )
+                    if trajectory.num_frames != orig_frames or not math.isclose(
+                        publish_hz, dataset.fps, abs_tol=1e-12
+                    ):
+                        console.print(
+                            f"[cyan]已线性插值重采样：原始 {orig_frames} 帧 ({dataset.fps:g} Hz) -> "
+                            f"{trajectory.num_frames} 帧（{publish_hz:g} Hz，{speed:g}x 速度，"
+                            f"预计耗时 {est_duration:.2f} s）[/cyan]"
+                        )
+                    else:
+                        console.print(
+                            f"[cyan]播放参数：{publish_hz:g} Hz，{speed:g}x 原速"
+                            f"（共 {trajectory.num_frames} 帧，预计耗时 {est_duration:.2f} s）[/cyan]"
+                        )
                     # 确认 2：确认开始执行轨迹
                     confirm_play = _confirm(
                         console,
-                        f"\\[确认 2/3] 已同步到起始状态，确认以 {playback_fps:g} Hz 开始执行 "
-                        f"Episode {selected.episode_index} 轨迹？",
+                        f"\\[确认 2/3] 已同步到起始状态，确认以 {publish_hz:g} Hz ({speed:g}x) "
+                        f"开始执行 Episode {selected.episode_index} 轨迹？",
                     )
 
                 if confirm_play:
@@ -565,6 +623,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
         console.print("[red]错误: --fps 必须为正有限数值[/red]")
         return 2
+    if not math.isfinite(args.speed) or args.speed <= 0:
+        console.print("[red]错误: --speed 必须为正有限数值[/red]")
+        return 2
 
     config_path = args.config if args.config is not None else default_config_path()
     try:
@@ -588,6 +649,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resolved_targets,
                 rosbridge_url=rosbridge_url,
                 effective_fps=effective_fps,
+                default_speed=float(args.speed),
                 dry_run=bool(args.dry_run),
             )
         )
