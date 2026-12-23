@@ -1,0 +1,53 @@
+# Galaxea R1 Lite 默认映射配置（适配 14 维 LeRobot v3 数据集）
+# 14 维顺序：左臂 6(rad) + 左夹爪 1(0~100) + 右臂 6(rad) + 右夹爪 1(0~100)
+
+rosbridge:
+  url: "ws://10.20.70.203:9090"   # 默认局域网地址；也可改为 ws://10.126.126.100:9090
+  connect_timeout_s: 5.0
+
+targets:
+  - name: "arm_left"
+    topic: "/motion_target/target_joint_state_arm_left"
+    msg_type: "sensor_msgs/msg/JointState"
+    feature: "action"
+    # 可选：同步起始状态时使用不同列（如 "observation.state"），默认与 feature 相同
+    # start_feature: "action"
+    indices: [0, 1, 2, 3, 4, 5]
+    # 也可改用 names 按 meta/info.json 的特征名称匹配（与 indices 二选一）：
+    # names:
+    #   - "target_joint_state_arm_left.position[0]"
+    #   - "target_joint_state_arm_left.position[1]"
+    #   - "target_joint_state_arm_left.position[2]"
+    #   - "target_joint_state_arm_left.position[3]"
+    #   - "target_joint_state_arm_left.position[4]"
+    #   - "target_joint_state_arm_left.position[5]"
+    scale: 1.0
+    offset: 0.0
+    home_position: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+  - name: "gripper_left"
+    topic: "/motion_target/target_position_gripper_left"
+    msg_type: "sensor_msgs/msg/JointState"
+    feature: "action"
+    indices: [6]
+    scale: 1.0
+    offset: 0.0
+    home_position: [100.0]
+
+  - name: "arm_right"
+    topic: "/motion_target/target_joint_state_arm_right"
+    msg_type: "sensor_msgs/msg/JointState"
+    feature: "action"
+    indices: [7, 8, 9, 10, 11, 12]
+    scale: 1.0
+    offset: 0.0
+    home_position: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+  - name: "gripper_right"
+    topic: "/motion_target/target_position_gripper_right"
+    msg_type: "sensor_msgs/msg/JointState"
+    feature: "action"
+    indices: [13]
+    scale: 1.0
+    offset: 0.0
+    home_position: [100.0]

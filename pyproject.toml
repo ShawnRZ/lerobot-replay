@@ -1,0 +1,29 @@
+[project]
+name = "lerobot-replay"
+version = "0.1.0"
+description = "Interactive LeRobot v3 trajectory replay over Rosbridge"
+readme = "README.md"
+authors = [
+    { name = "Shawn", email = "renzexuan@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "pyarrow>=27.0.0",
+    "pyyaml>=6.0.5",
+    "rich>=15.0.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+lerobot-replay = "lerobot_replay:main"
+
+[build-system]
+requires = ["uv_build>=0.11.29,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

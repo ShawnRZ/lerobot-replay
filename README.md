@@ -1,0 +1,39 @@
+# lerobot-replay
+
+在开发机上通过 **Rosbridge (`ws://<host>:9090`)** 交互式重放 **LeRobot v3** 格式数据集的动作轨迹，无需改动机器人端代码或拷贝数据集。
+
+## 快速开始
+
+```bash
+# 使用默认配置（configs/galaxea_r1lite.yaml）
+uv run lerobot-replay /path/to/lerobot_v3_dataset
+
+# 指定自定义映射配置，或临时覆盖 rosbridge 地址 / 帧率
+uv run lerobot-replay /path/to/lerobot_v3_dataset \
+  -c configs/galaxea_r1lite.yaml \
+  --url ws://10.126.126.100:9090 \
+  --fps 15
+
+# 空跑模式（不连网、不发送真机指令，走完整交互流程校验配置）
+uv run lerobot-replay /path/to/lerobot_v3_dataset --dry-run
+```
+
+## 交互流程
+
+1. 启动后读取 `meta/info.json` 与 `meta/episodes/**/*.parquet`，列出所有 episode 的 **ID、帧数、时长**（支持翻页 `n`/`p`、显示全部 `a`、退出 `q`）。
+2. 输入 Episode ID，展示该 episode 详情与第 0 帧起始状态预览。
+3. **[确认 1/3]** 二次确认所选 episode → 单次发布第 0 帧同步到起始状态。
+4. **确认播放频率**：输入本次播放频率（Hz），直接回车使用数据集默认 `fps`（或 `--fps` 指定值），并显示预计播放时长。
+5. **[确认 2/3]** 确认以该频率开始执行整条轨迹（按 `Ctrl-C` 可随时中止）。
+6. **[确认 3/3]** 确认回到配置中指定的 `home_position` 初始状态，然后返回列表继续选择或退出。
+
+## 配置文件说明
+
+参考 [configs/galaxea_r1lite.yaml](configs/galaxea_r1lite.yaml)。每个 `target` 支持：
+
+- `name` / `topic` / `msg_type`（默认 `sensor_msgs/msg/JointState`）
+- `feature`：parquet 中的特征列名（默认 `action`）
+- `start_feature`：可选，同步起点时使用的特征列名（默认同 `feature`，也可设为 `observation.state`）
+- `indices` 或 `names`（二选一；都不写则取整列）：按数组下标或按 `meta/info.json` 中的特征 `names` 匹配维度
+- `scale` / `offset`：发送前做线性变换 `raw * scale + offset`
+- `home_position`：执行完成后确认回位时发送的固定目标位置
