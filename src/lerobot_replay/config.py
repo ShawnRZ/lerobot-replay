@@ -46,16 +46,11 @@ class ReplayConfig:
 
 
 def default_config_path() -> Path:
-    """定位项目默认的 Galaxea R1 Lite 映射配置文件。"""
-    repo_candidate = (
-        Path(__file__).resolve().parents[2] / "configs" / "galaxea_r1lite.yaml"
-    )
-    if repo_candidate.is_file():
-        return repo_candidate
-    cwd_candidate = Path.cwd() / "configs" / "galaxea_r1lite.yaml"
-    if cwd_candidate.is_file():
-        return cwd_candidate
-    return repo_candidate
+    """定位内置的默认 Galaxea R1 Lite 映射配置文件。"""
+    bundled = Path(__file__).resolve().parent / "configs" / "galaxea_r1lite.yaml"
+    if bundled.is_file():
+        return bundled
+    return Path.cwd() / "configs" / "galaxea_r1lite.yaml"
 
 
 def _require_str(raw: dict[str, Any], key: str, ctx: str) -> str:

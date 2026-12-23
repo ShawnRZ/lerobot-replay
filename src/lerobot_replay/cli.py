@@ -53,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help="YAML 特征映射配置文件路径（默认 configs/galaxea_r1lite.yaml）",
+        help="YAML 特征映射配置文件路径（默认使用内置的 galaxea_r1lite.yaml）",
     )
     parser.add_argument(
         "--url",

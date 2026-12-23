@@ -2,21 +2,38 @@
 
 在开发机上通过 **Rosbridge (`ws://<host>:9090`)** 交互式重放 **LeRobot v3** 格式数据集的动作轨迹，无需改动机器人端代码或拷贝数据集。
 
+## 安装
+
+使用 `uv tool` 全局安装：
+
+```bash
+uv tool install git+https://github.com/ShawnRZ/lerobot-replay.git
+```
+
+升级与卸载：
+
+```bash
+uv tool upgrade lerobot-replay
+uv tool uninstall lerobot-replay
+```
+
 ## 快速开始
 
 ```bash
-# 使用默认配置（configs/galaxea_r1lite.yaml）
-uv run lerobot-replay /path/to/lerobot_v3_dataset
+# 使用内置默认配置（galaxea_r1lite.yaml）
+lerobot-replay /path/to/lerobot_v3_dataset
 
 # 指定自定义映射配置，或临时覆盖 rosbridge 地址 / 帧率
-uv run lerobot-replay /path/to/lerobot_v3_dataset \
-  -c configs/galaxea_r1lite.yaml \
+lerobot-replay /path/to/lerobot_v3_dataset \
+  -c /path/to/my_robot.yaml \
   --url ws://10.126.126.100:9090 \
   --fps 15
 
 # 空跑模式（不连网、不发送真机指令，走完整交互流程校验配置）
-uv run lerobot-replay /path/to/lerobot_v3_dataset --dry-run
+lerobot-replay /path/to/lerobot_v3_dataset --dry-run
 ```
+
+如果在源码目录开发调试，也可以用 `uv run lerobot-replay ...`。
 
 ## 交互流程
 
@@ -29,7 +46,7 @@ uv run lerobot-replay /path/to/lerobot_v3_dataset --dry-run
 
 ## 配置文件说明
 
-参考 [configs/galaxea_r1lite.yaml](configs/galaxea_r1lite.yaml)。每个 `target` 支持：
+参考内置默认配置 [src/lerobot_replay/configs/galaxea_r1lite.yaml](src/lerobot_replay/configs/galaxea_r1lite.yaml)。每个 `target` 支持：
 
 - `name` / `topic` / `msg_type`（默认 `sensor_msgs/msg/JointState`）
 - `feature`：parquet 中的特征列名（默认 `action`）

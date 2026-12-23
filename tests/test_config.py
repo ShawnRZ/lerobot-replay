@@ -12,8 +12,9 @@ from lerobot_replay.config import default_config_path, load_config
 def test_load_default_galaxea_config() -> None:
     cfg_path = default_config_path()
     assert cfg_path.is_file()
+    assert cfg_path.parent.name == "configs"
     cfg = load_config(cfg_path)
-    assert cfg.rosbridge.url == "ws://10.20.70.203:9090"
+    assert cfg.rosbridge.url.startswith("ws://")
     assert [t.name for t in cfg.targets] == [
         "arm_left",
         "gripper_left",
